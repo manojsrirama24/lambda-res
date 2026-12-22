@@ -1,0 +1,578 @@
+Secure AWS Lambda to RDS Connectivity
+End-to-End Implementation Guide
+1. Introduction
+1.1 Objective
+This document explains how to build a secure AWS environment in which an AWS Lambda function connects to an existing Amazon RDS MySQL database located in a separate VPC.
+The implementation starts with the required AWS networking, IAM permissions and security configurations. It then explains how to create the Lambda function, prepare its Python dependencies, retrieve database credentials securely and validate the database connection.
+The document is intended to be self-sufficient so that an engineer working on another shift can understand, implement, test and troubleshoot the setup.
+
+1.2 Scope
+This implementation covers:
+Creating a dedicated VPC for Lambda.
+Creating private subnets and required network components.
+Connecting the Lambda VPC to the existing database VPC.
+Configuring routing and security groups.
+Creating an AWS Secrets Manager secret.
+Creating an IAM execution role with least-privilege permissions.
+Building a Python Lambda Layer using AWS CloudShell.
+Creating and configuring the Lambda function.
+Connecting Lambda to the existing RDS MySQL database.
+Testing, monitoring and troubleshooting the connection.
+
+1.3 Expected outcome
+At the end of the implementation:
+Lambda runs inside private subnets in the new Lambda VPC.
+Lambda can securely reach the existing RDS instance.
+Database credentials are retrieved from Secrets Manager instead of being hardcoded.
+Only approved network traffic is permitted.
+Lambda execution information is available in CloudWatch Logs.
+An authorized IAM user can invoke the function.
+2. Prerequisites
+Before starting, the engineer should understand the following AWS services and concepts.
+Amazon VPC: Basic understanding of VPCs, CIDR ranges and subnets
+Subnets: Difference between public and private subnets
+Route tables: How routes control communication between networks
+VPC Peering: How two VPCs communicate privately
+Security Groups: Inbound and outbound traffic rules
+AWS Lambda: Function, runtime, execution role and VPC configuration
+Amazon RDS: Database endpoint, port and security groups
+AWS Secrets Manager: Secure storage and retrieval of credentials
+AWS IAM: Roles, policies and permissions
+AWS CloudWatch: Lambda execution logs and troubleshooting
+AWS CloudShell: Running AWS CLI and Linux commands
+
+2.1 Required access
+The engineer must have authorized AWS access with sufficient permissions to:
+Create and configure VPC resources.
+Create VPC peering connections and routes, if approved.
+Modify security groups.
+Create IAM roles and policies.
+Create Secrets Manager secrets.
+Create Lambda functions and Lambda Layers.
+View RDS configuration.
+View CloudWatch Logs.
+Do not use an administrator account for routine Lambda execution. Use a dedicated execution role with only the permissions required by the function.
+
+2.2 Information to collect before implementation
+Obtain the following information from the AWS environment owner:
+AWS account ID: <AWS_ACCOUNT_ID>
+AWS Region: us-west-2
+Existing RDS VPC ID: <EXISTING_RDS_VPC_ID>
+Existing RDS VPC CIDR: <EXISTING_RDS_VPC_CIDR>
+Existing RDS subnet IDs: <RDS_SUBNET_IDS>
+Existing RDS security group ID: <RDS_SECURITY_GROUP_ID>
+RDS endpoint: <RDS_ENDPOINT>
+RDS port: 3306
+New Lambda VPC CIDR: <NEW_LAMBDA_VPC_CIDR>
+New Lambda subnet IDs: <LAMBDA_PRIVATE_SUBNET_IDS>
+Lambda security group ID: <LAMBDA_SECURITY_GROUP_ID>
+Connectivity method: <VPC_PEERING_OR_TRANSIT_GATEWAY>
+Important: Confirm that the new Lambda VPC CIDR does not overlap with the existing RDS VPC CIDR. Do not create the VPC or connectivity until the network owner approves the CIDR and connectivity design.
+3. Architecture Design
+3.1 Architecture overview
+The architecture uses two separate VPCs.
+VPC 1 – New Lambda VPC
+This VPC is created specifically to host the Lambda function and its network interfaces. It contains:
+Private subnets.
+Lambda function network interfaces.
+Lambda security group.
+Secrets Manager interface VPC endpoint.
+Route tables required to reach the existing RDS VPC.
+
+VPC 2 – Existing Database VPC
+This VPC already hosts the RDS MySQL database. It contains:
+Existing private database subnets.
+Amazon RDS MySQL 8.4.10.
+RDS security group.
+Existing database route tables.
+
+Connectivity between the VPCs
+The two VPCs must be connected using an approved private networking method, such as VPC Peering or Transit Gateway.
+For a simple two-VPC connection in the same AWS Region, VPC Peering may be suitable if the CIDRs do not overlap and the network team approves it. If the organization already uses Transit Gateway, follow the existing network architecture instead.
+
+3.2 Architecture flow
+An authorized IAM user invokes the Lambda function through the AWS Console or AWS CLI.
+AWS Lambda executes the function using its IAM execution role.
+Lambda retrieves database credentials from AWS Secrets Manager.
+The Lambda function connects to the existing RDS database over the private network.
+The RDS security group allows MySQL traffic only from the approved Lambda security group.
+Lambda execution information is sent to Amazon CloudWatch Logs.
+
+3.3 Network security principles
+Lambda must not require a public IP address.
+RDS must not be exposed publicly for this implementation.
+Database credentials must not be hardcoded in Lambda source code.
+Only TCP port 3306 should be permitted from the approved Lambda security group to the RDS security group.
+Secrets Manager access should use a private interface VPC endpoint where appropriate.
+IAM permissions must follow least privilege.
+Database access should use a dedicated database user with only the permissions required by the application.
+4. Create the Lambda VPC
+4.1 Why a separate VPC is required
+A dedicated Lambda VPC provides network isolation between the Lambda workload and other AWS resources.
+It allows the engineering team to control:
+Which subnets Lambda can use.
+Which network destinations Lambda can access.
+Which security groups control traffic.
+How Lambda communicates with the existing database VPC.
+The existing RDS VPC should not be modified unnecessarily. Only the required connectivity, routes and security-group rules should be added.
+
+4.2 Create the VPC
+Sign in to the AWS Management Console.
+Open the Amazon VPC service.
+Select Your VPCs.
+Select Create VPC.
+Choose VPC only.
+Enter a name, for example: lambda-vpc
+Enter the CIDR block approved by the network team: <NEW_LAMBDA_VPC_CIDR>
+Select the appropriate tenancy option.
+Create the VPC.
+Record the new VPC ID and CIDR in the implementation record.
+
+4.3 Create private subnets
+Create at least two private subnets in different Availability Zones, subject to the organization's availability requirements.
+Example naming:
+lambda-private-subnet-a
+lambda-private-subnet-b
+Use non-overlapping subnet CIDRs within the new Lambda VPC CIDR.
+Associate the subnets with private route tables.
+Note: The actual CIDR ranges and Availability Zones must be selected according to the approved network plan. Do not copy example CIDRs from another environment.
+
+4.4 Create route tables
+Open VPC → Route Tables.
+Create a route table named yoloh-lambda-private-rt.
+Select the newly created Lambda VPC.
+Associate the private subnets with the route table.
+Add the route to the existing RDS VPC after the approved VPC connectivity is established.
+The route destination will be: <EXISTING_RDS_VPC_CIDR>
+The route target will be the approved VPC Peering connection or Transit Gateway.
+
+5. Establish Connectivity Between the VPCs
+5.1 VPC Peering option
+If VPC Peering is the approved method:
+Open VPC → Peering Connections.
+Select Create peering connection.
+Enter a name such as yoloh-lambda-to-rds-peering.
+Select the new Lambda VPC as the requester VPC.
+Select the existing RDS VPC as the accepter VPC.
+Create the peering connection.
+Accept the peering request from the accepter VPC account, if required.
+Confirm that the peering connection status is Active.
+If the VPCs belong to different AWS accounts, the accepter account must approve the request.
+
+5.2 Configure routes in both VPCs
+A peering connection alone does not create the routes. Routes must be configured in both directions.
+Lambda VPC route table: Destination = Existing RDS VPC CIDR, Target = VPC Peering connection
+Existing RDS VPC route table: Destination = New Lambda VPC CIDR, Target = VPC Peering connection
+If Transit Gateway is used, configure the corresponding Transit Gateway routes and attachments instead.
+
+5.3 Important networking considerations
+VPC Peering does not support transitive routing.
+Both VPC CIDRs must be non-overlapping for VPC Peering.
+The route tables associated with the actual Lambda and RDS subnets must contain the required routes.
+Network ACLs must not block the required traffic.
+A peering connection does not automatically provide access to the internet or other VPCs.
+If DNS resolution across VPCs is required, configure the appropriate VPC peering DNS options and verify the RDS endpoint resolution.
+
+6. Configure Security Groups
+Security groups control which network traffic is allowed.
+
+6.1 Lambda security group
+Create a security group named: yoloh-lambda-sg
+Associate it with the new Lambda VPC.
+Recommended outbound permissions:
+Type: MySQL, Protocol: TCP, Port: 3306, Destination: Existing RDS security group or approved RDS network range
+Type: HTTPS, Protocol: TCP, Port: 443, Destination: Secrets Manager VPC endpoint security group
+Use the most restrictive destination supported by the approved architecture.
+Do not add unrestricted outbound rules unless specifically approved.
+
+6.2 Secrets Manager endpoint security group
+Create or use a security group for the Secrets Manager interface endpoint.
+Inbound permission:
+Type: HTTPS, Protocol: TCP, Port: 443, Source: Lambda security group
+
+6.3 RDS security group
+Update the existing RDS security group only after approval from the database/network owner.
+Add the following inbound rule:
+Type: MySQL/Aurora, Protocol: TCP, Port: 3306, Source: Approved Lambda security group
+Where supported, use the Lambda security group as the source rather than opening the database to an entire CIDR range.
+Do not configure: 0.0.0.0/0 on TCP port 3306.
+
+
+6.4 Security validation
+Confirm that:
+Lambda can reach the RDS endpoint on TCP port 3306.
+Only the approved Lambda security group can initiate the database connection.
+Lambda can reach the Secrets Manager endpoint on TCP port 443.
+No unnecessary public inbound access is configured.
+
+7. Configure AWS Secrets Manager
+7.1 Purpose
+AWS Secrets Manager securely stores the database credentials.
+The Lambda function retrieves the credentials at runtime. The password should not be stored directly in the Python source code, Lambda environment variables or Git repository.
+
+7.2 Create the secret
+Open AWS Secrets Manager.
+Select Store a new secret.
+Select Other type of secret.
+Add the database credential fields.
+Example JSON structure:
+{ "username": "<DATABASE_USERNAME>", "password": "<DATABASE_PASSWORD>", "host": "<RDS_ENDPOINT>", "port": 3306, "dbname": "masterdb" }
+Select the appropriate encryption key according to the organization's security policy.
+Enter the secret name: xxxxxxxxx(ARN)
+Review the configuration.
+Store the secret.
+The actual username and password must be supplied through the approved credential-management process. Do not place real credentials in this document.
+
+7.3 Create the Secrets Manager VPC endpoint
+To access Secrets Manager privately from Lambda:
+Open VPC → Endpoints.
+Select Create endpoint.
+Enter a name such as secretsmanager-endpoint.
+Select the AWS services category.
+Search for the Secrets Manager service for the us-west-2 Region.
+Select the appropriate interface endpoint service.
+Select the new Lambda VPC.
+Select the private subnets.
+Associate the endpoint security group created for HTTPS access.
+Enable private DNS if appropriate for the environment.
+Create the endpoint.
+The endpoint security group must allow inbound TCP port 443 from the Lambda security group.
+Important: Confirm that the Lambda function uses the VPC containing this endpoint, or that an approved private route to the endpoint exists.
+
+8. Create the Lambda IAM Execution Role
+8.1 Purpose
+The Lambda execution role allows the function to access AWS services during execution.
+Create a dedicated role: lambda-mysql-rds-demo-role
+
+8.2 Create the role
+Open AWS IAM.
+Select Roles.
+Select Create role.
+Select AWS service.
+Select Lambda as the use case.
+Create the role.
+Attach the required permissions.
+The role requires permissions for:
+Writing execution logs to CloudWatch.
+Retrieving the specific database secret.
+Managing Lambda network interfaces when the function is configured for VPC access.
+Use the AWS-managed Lambda VPC execution policy where appropriate and restrict Secrets Manager access to the exact secret ARN.
+
+8.3 Example Secrets Manager permission
+Replace the account ID and secret ARN with the actual values.
+{ "Version": "2012-10-17", "Statement": [ { "Sid": "ReadDatabaseSecret", "Effect": "Allow", "Action": [ "secretsmanager:GetSecretValue" ], "Resource": "<DATABASE_SECRET_ARN>" } ] }
+If the secret uses a customer-managed KMS key, add the necessary kms:Decrypt permission for that key, subject to the key policy.
+Do not grant access to all secrets using a wildcard resource.
+
+9. Build the Python Lambda Layer Using AWS CloudShell
+9.1 Why a Lambda Layer is required
+The Lambda function uses the PyMySQL Python package to communicate with the MySQL database.
+A Lambda Layer allows the dependency to be packaged separately from the function source code.
+This makes dependency management and reuse easier.
+
+9.2 Open AWS CloudShell
+Sign in to the AWS Management Console.
+Select the CloudShell icon.
+Confirm that the active Region is us-west-2.
+Run the following commands.
+
+9.3 Create the layer directory
+mkdir -p lambda-layer/python
+This creates the directory structure required for a Python Lambda Layer.
+
+9.4 Install PyMySQL
+pip install PyMySQL -t lambda-layer/python
+This installs PyMySQL and its package files into the python directory.
+For a controlled production build, pin the dependency to the version approved by the project, for example:
+pip install "PyMySQL==<APPROVED_VERSION>" -t lambda-layer/python
+Replace <APPROVED_VERSION> with the version selected and tested by the project.
+
+9.5 Create the ZIP file
+cd lambda-layer
+zip -r ../mysql-layer.zip python/
+cd ..
+This creates the ZIP package containing the Python dependency.
+
+9.6 Verify the ZIP file
+ls -lh mysql-layer.zip
+The output should show the generated ZIP file.
+Optionally inspect its contents:
+unzip -l mysql-layer.zip | head -30
+The ZIP file must contain a top-level python/ directory.
+
+9.7 Publish the Lambda Layer
+Using AWS CLI:
+aws lambda publish-layer-version \
+  --layer-name mysql-pymysql-layer \
+  --description "PyMySQL dependency for YOLOH MySQL Lambda" \
+  --zip-file fileb://mysql-layer.zip \
+  --compatible-runtimes python3.13 \
+  --region us-west-2
+Record the returned Layer Version ARN.
+Compatibility note: Build and test the layer for the Lambda runtime and architecture being used. PyMySQL is primarily Python code, but dependencies and other packages may have native components. If native packages are added later, build them for the correct Lambda Linux environment and architecture.
+
+10. Create the Lambda Function
+10.1 Create the function
+Open AWS Lambda.
+Select Create function.
+Choose Author from scratch.
+Enter the function name: mysql-rds-demo
+Select runtime: Python 3.13
+Select the approved architecture.
+Under Permissions, choose the existing role: lambda-mysql-rds-demo-role
+Create the function.
+
+10.2 Configure VPC access
+Open the Lambda function.
+Select Configuration → VPC.
+Select Edit.
+Choose the new Lambda VPC.
+Select the approved private subnets.
+Select the Lambda security group.
+Save the configuration.
+Wait for the Lambda VPC configuration to complete.
+Lambda requires the appropriate execution-role permissions to create and manage network interfaces.
+
+10.3 Attach the Lambda Layer
+Open the Lambda function.
+Scroll to the Layers section.
+Select Add a layer.
+Choose Custom layers.
+Select mysql-pymysql-layer.
+Select the published version.
+Add the layer.
+
+10.4 Configure environment variables
+Only non-secret configuration values should be placed in Lambda environment variables.
+Example:
+DB_SECRET_ARN = <DATABASE_SECRET_ARN>
+AWS_REGION = us-west-2
+Do not add the database password as an environment variable.
+
+11. Implement the Database Connection
+11.1 Application flow
+The Lambda function should:
+Read the secret ARN from its environment variable.
+Retrieve the secret from Secrets Manager.
+Parse the JSON response.
+Establish a MySQL connection using PyMySQL.
+Execute only the approved database operation.
+Close the database connection.
+Return a safe response without exposing credentials.
+
+11.2 Example Python implementation
+The following is an example connection implementation. Replace the secret ARN configuration and database operation with the approved application requirements.
+import os
+import json
+import boto3
+import pymysql
+
+def lambda_handler(event, context):
+    region = os.environ.get("AWS_REGION", "us-west-2")
+    secret_arn = os.environ["DB_SECRET_ARN"]
+
+    session = boto3.session.Session()
+    secrets_client = session.client(
+        service_name="secretsmanager",
+        region_name=region
+    )
+
+    response = secrets_client.get_secret_value(
+        SecretId=secret_arn
+    )
+    secret = json.loads(response["SecretString"])
+
+    connection = pymysql.connect(
+        host=secret["host"],
+        user=secret["username"],
+        password=secret["password"],
+        database=secret["dbname"],
+        port=int(secret.get("port", 3306)),
+        connect_timeout=10,
+        read_timeout=10,
+        write_timeout=10,
+        cursorclass=pymysql.cursors.DictCursor
+    )
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1 AS healthcheck")
+            result = cursor.fetchone()
+            return {
+                "statusCode": 200,
+                "body": json.dumps({
+                    "message": "Database connection successful",
+                    "result": result
+                })
+            }
+    finally:
+        connection.close()
+TLS requirement: For production, configure MySQL TLS certificate verification using the appropriate AWS RDS CA bundle and PyMySQL SSL settings. Do not treat an encrypted connection without certificate verification as equivalent to fully verified TLS.
+Database permissions: Use a dedicated database account with only the privileges required by the Lambda function. A health-check function should not require administrative database privileges.
+
+12. Deploy and Test the Lambda Function
+12.1 Deploy the code
+Open the Lambda function.
+Select the Code tab.
+Add the Python implementation.
+Save or deploy the code.
+Confirm that the correct Lambda Layer is attached.
+
+12.2 Create a test event
+Create a test event with: {}
+The example health-check implementation does not require additional input.
+
+12.3 Execute the test
+Select Test.
+Select the test event.
+Run the function.
+Review the execution result.
+Expected result:
+{ "statusCode": 200, "body": "{\"message\": \"Database connection successful\", \"result\": {\"healthcheck\": 1}}" }
+The exact output may vary depending on the function implementation.
+
+12.4 Verify CloudWatch Logs
+Open the Lambda function.
+Select Monitor.
+Select View CloudWatch logs.
+Open the latest log stream.
+Review the execution result and any errors.
+Never print the secret value, database password or other sensitive information in the logs.
+
+13. Operational Validation Checklist
+Use this checklist before handing over the implementation.
+Lambda VPC: Correct newly created VPC
+Lambda subnets: Approved private subnets
+Lambda security group: Approved outbound rules
+RDS VPC: Existing database VPC
+VPC connectivity: Approved connection is active
+Lambda route table: Route to existing RDS VPC
+RDS route table: Return route to Lambda VPC
+RDS security group: TCP 3306 allowed only from approved Lambda source
+Secrets Manager: Secret exists and contains approved credentials
+Secrets Manager endpoint: Private endpoint reachable from Lambda
+IAM role: Required permissions only
+Lambda Layer: Correct runtime-compatible version attached
+Lambda function: Correct runtime and VPC configuration
+Database connection: Health check succeeds
+CloudWatch Logs: Execution details available without secrets
+
+14. Troubleshooting
+Lambda times out: Missing routes or blocked traffic -> Check VPC routes, security groups and network ACLs
+Connection refused: Database port or service issue -> Verify RDS endpoint, status and port 3306
+Access denied for user: Incorrect database credentials or permissions -> Verify secret and database-user grants
+Secrets Manager access denied: Missing IAM permission -> Verify secretsmanager:GetSecretValue and secret ARN
+Secrets Manager timeout: Endpoint or route configuration issue -> Check endpoint status, endpoint SG and DNS
+Unable to import PyMySQL: Incorrect Layer package structure -> Verify ZIP contains python/pymysql
+Lambda cannot create network interface: Missing VPC execution permissions -> Review execution-role permissions
+DNS resolution failure: DNS or VPC configuration issue -> Verify VPC DNS settings and endpoint resolution
+TLS verification failure: Missing or incorrect RDS CA bundle -> Verify CA bundle and SSL configuration
+
+14.1 Useful AWS CLI checks
+Check the Lambda configuration:
+aws lambda get-function-configuration \
+  --function-name mysql-rds-demo \
+  --region us-west-2
+Check the VPC peering connection:
+aws ec2 describe-vpc-peering-connections \
+  --region us-west-2
+Check the Lambda VPC:
+aws ec2 describe-vpcs \
+  --region us-west-2
+Check security groups:
+aws ec2 describe-security-groups \
+  --region us-west-2
+Check route tables:
+aws ec2 describe-route-tables \
+  --region us-west-2
+Check Lambda Layer versions:
+aws lambda list-layer-versions \
+  --layer-name mysql-pymysql-layer \
+  --region us-west-2
+These commands display environment information. Review the returned IDs and values before making any changes.
+
+15. Monitoring and Maintenance
+The engineering team should periodically review:
+Lambda execution failures and timeouts.
+CloudWatch log errors.
+Lambda duration and invocation metrics.
+Secrets Manager access and secret rotation requirements.
+IAM role permissions.
+Security-group rules.
+VPC connectivity and route-table configuration.
+RDS availability and database performance.
+Lambda runtime and dependency support.
+Database credentials should be rotated according to the organization's credential-management policy. If credentials are rotated, verify that the Lambda function can retrieve and use the updated secret.
+
+16. Cleanup and Resource Ownership
+Do not delete existing shared RDS resources as part of Lambda cleanup.
+If the test implementation must be removed, first obtain approval from the resource owner.
+Resources that may have been created specifically for this implementation include:
+Lambda function mysql-rds-demo.
+Lambda Layer mysql-pymysql-layer.
+Lambda execution role lambda-mysql-rds-demo-role.
+Dedicated Lambda security group.
+New Lambda VPC and its subnets.
+Secrets Manager VPC endpoint.
+VPC Peering connection, if created solely for this implementation.
+Dedicated Secrets Manager secret, subject to credential-retention requirements.
+Before deleting a VPC, verify that no other workload depends on its subnets, endpoints, route tables or security groups.
+
+17. Implementation Handover
+The engineer completing the implementation must record:
+Lambda function name: mysql-rds-demo
+Lambda runtime: Python 3.13
+Lambda VPC ID: <NEW_LAMBDA_VPC_ID>
+Lambda subnet IDs: <LAMBDA_PRIVATE_SUBNET_IDS>
+Lambda security group: <LAMBDA_SECURITY_GROUP_ID>
+Existing RDS VPC ID: <EXISTING_RDS_VPC_ID>
+RDS endpoint: <RDS_ENDPOINT>
+RDS database: yolohmasterdb
+RDS port: 3306
+Connectivity method: <VPC_PEERING_OR_TRANSIT_GATEWAY>
+Secrets Manager secret ARN: <DATABASE_SECRET_ARN>
+Lambda execution role: lambda-mysql-rds-demo-role
+Lambda Layer version ARN: <LAYER_VERSION_ARN>
+Test result: <SUCCESS_OR_FAILURE>
+Implementation date: <DATE>
+Implemented by: <ENGINEER_NAME>
+Reviewed by: <REVIEWER_NAME>
+
+Final acceptance criteria
+The implementation can be considered complete when:
+The new Lambda VPC has been created and approved.
+Private connectivity to the existing RDS VPC is established.
+Both sides have the required routes.
+Security groups permit only the required traffic.
+Lambda can retrieve credentials from Secrets Manager.
+Lambda can establish a verified TLS connection to RDS.
+The database health check succeeds.
+CloudWatch Logs show successful execution without exposing sensitive data.
+The final resource IDs, configuration and test results are recorded for operational handover.
+Record the VPC ID, two subnet IDs, RDS port (3306), and Security Group ID attached to the dev RDS instance:
+Console: RDS → Databases → select dev DB → Connectivity & security tab → note VPC, Subnets, Port, and VPC Security Group (yoloh-dev-rds-sg).
+CLI verification (read-only):
+aws rds describe-db-instances --region us-west-2 \
+  --query "DBInstances[].{Id:DBInstanceIdentifier,Port:Endpoint.Port,Vpc:DBSubnetGroup.VpcId,SGs:VpcSecurityGroups[].VpcSecurityGroupId}" \
+  --output table
+
+aws ec2 describe-security-groups --region us-west-2 \
+  --filters Name=group-name,Values=yoloh-dev-rds-sg \
+  --query "SecurityGroups[0].GroupId" --output text
+Recorded dev values: VPC vpc-05a9b2924a230126c (172.31.0.0/16), subnets subnet-0b5fc28c17c3dd625 & subnet-0ec64989ad337e158, port 3306, SG name yoloh-dev-rds-sg.
+Step 2: Verify the Secrets Manager Secret (Metadata Only)
+Confirm the secret ARN and expected JSON keys (rds_user, rds_password, rds_url):
+Console: Secrets Manager → Secrets → yoloh-secrets → copy the full Secret ARN (including AWS's 6-character random suffix -ryd7GH).
+CLI metadata check (safe—does NOT print passwords):
+aws secretsmanager describe-secret --region us-west-2 \
+  --secret-id yoloh-secrets-ryd7GH \
+  --query "{Name:Name,ARN:ARN}" --output table
+Security warning: Do NOT run get-secret-value or click "Retrieve secret value" during screen-shares or in shared logs.
+Step 3: Create lambda-mysql-sg & Allow Port 3306 on RDS SG
+
+
+Create Security Group lambda-mysql-sg inside vpc-05a9b2924a230126c (no inbound rules needed).
+Add outbound rule on lambda-mysql-sg: TCP 3306 → destination SG yoloh-dev-rds-sg.
+Add inbound rule on yoloh-dev-rds-sg: TCP 3306 → source SG lambda-mysql-sg (recorded rule ID: sgr-0ff3987f0c8b62ac3).
+
+
